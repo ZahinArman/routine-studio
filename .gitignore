@@ -1,0 +1,30 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+dist-ssr/
+
+# Local environment & secrets
+.env
+.env.*
+!.env.example
+*.local
+*.pem
+*.key
+
+# User PDFs & local data
+*.pdf
+
+# Logs & test artifacts
+logs/
+*.log
+npm-debug.log*
+coverage/
+
+# Editor & OS files
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db

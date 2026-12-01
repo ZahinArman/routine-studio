@@ -1,0 +1,85 @@
+:root {
+  /* Mineral Chalk-Sage Ground & Unshadowed Sheets */
+  --ground: #F2F4F3;
+  --surface: #FFFFFF;
+  --surface-subtle: #EAEFED;
+  --surface-hover: #E2E9E5;
+
+  /* Ink */
+  --ink: #13201C;
+  --ink-muted: #4E5F5A;
+  --ink-secondary: #4E5F5A;
+  --ink-on-accent: #FFFFFF;
+
+  /* Pine Accent */
+  --accent: #0F6A52;
+  --accent-hover: #0B5340;
+  --accent-tint: #E6F2EE;
+  --accent-border: #9CCAB9;
+
+  /* Structural Rules & Inputs */
+  --rule: #D4DDD9;
+  --rule-strong: #B0BEB8;
+  --border-input: #6D7E78;
+
+  /* Status Tokens */
+  --status-success: #14532D;
+  --status-success-bg: #ECFDF3;
+  --status-success-border: #A7F3D0;
+
+  --status-warning: #854D0E;
+  --status-warning-bg: #FEFCE8;
+  --status-warning-border: #FDE047;
+
+  --status-danger: #991B1B;
+  --status-danger-bg: #FEF2F2;
+  --status-danger-border: #FECACA;
+
+  --status-info: #0F5E48;
+  --status-info-bg: #EBF5F1;
+  --status-info-border: #A7D7C5;
+
+  /* Typography */
+  --font-display: 'Bricolage Grotesque', system-ui, sans-serif;
+  --font-sans: 'Archivo', system-ui, sans-serif;
+
+  /* Radii & Elevation */
+  --radius-block: 2px;
+  --radius-sm: 6px;
+  --radius-lg: 10px;
+  --radius-pill: 999px;
+  --shadow-dialog: 0 20px 48px rgba(19, 32, 28, 0.18), 0 2px 8px rgba(19, 32, 28, 0.08);
+
+  /* Layout */
+  --container-max: 1180px;
+  --header-height: 56px;
+
+  /* 7 Low-Chroma Mineral & Botanical Timetable Course Slots */
+  --course-0-bg: #E6F2EE;
+  --course-0-border: #9CCAB9;
+  --course-0-ink: #0E4D3C;
+
+  --course-1-bg: #EBF1F6;
+  --course-1-border: #B4C8DB;
+  --course-1-ink: #1D3B56;
+
+  --course-2-bg: #F7F1E3;
+  --course-2-border: #DEC795;
+  --course-2-ink: #59400D;
+
+  --course-3-bg: #F2ECF6;
+  --course-3-border: #CEBBE0;
+  --course-3-ink: #472763;
+
+  --course-4-bg: #EDF4E8;
+  --course-4-border: #BAD4AA;
+  --course-4-ink: #264917;
+
+  --course-5-bg: #F7ECEB;
+  --course-5-border: #DFB6B3;
+  --course-5-ink: #68231F;
+
+  --course-6-bg: #ECEFF2;
+  --course-6-border: #BDC5CE;
+  --course-6-ink: #283542;
+}
