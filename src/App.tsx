@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CourseSelectStep } from './components/CourseSelectStep';
 import { ManualBuilderStep } from './components/ManualBuilderStep';
 import { PdfUploadStep } from './components/PdfUploadStep';
@@ -24,6 +24,20 @@ import {
   solveSchedules,
 } from './engine/scheduler';
 import { detectClassTimeBlocks, rerankRoutines } from './engine/scoring';
+import {
+  clearPersistedSession,
+  getPathForStep,
+  getTitleForStep,
+  hasPersistedSessionFlag,
+  isPageReload,
+  loadPersistedSession,
+  parsePathname,
+  resolveHydratedSession,
+  saveSessionState,
+  saveSourceBlob,
+  type PersistedSessionState,
+  type PersistedSource,
+} from './engine/sessionPersistence';
 import { normalizeCourseCode } from './engine/timeAndDays';
 import type {
   AdvisingPreferences,
@@ -91,7 +105,109 @@ function mergeManualIntoIndex(
   };
 }
 
+function restoreActiveSource(saved: PersistedSource): ActiveSource {
+  if (saved.kind === 'file') {
+    return {
+      kind: 'file',
+      file: new File([saved.bytes], saved.fileName, {
+        type: saved.mimeType || 'application/pdf',
+      }),
+    };
+  }
+  if (saved.kind === 'sample-pdf') {
+    return {
+      kind: 'sample-pdf',
+      sampleId: saved.sampleId,
+      fileName: saved.fileName,
+      bytes: new Uint8Array(saved.bytes),
+    };
+  }
+  return {
+    kind: 'sample-direct',
+    sampleId: saved.sampleId,
+    fileName: saved.fileName,
+    convention: saved.convention,
+  };
+}
+
+async function serializeActiveSource(active: ActiveSource): Promise<PersistedSource> {
+  if (active.kind === 'file') {
+    const bytes = await active.file.arrayBuffer();
+    return {
+      kind: 'file',
+      fileName: active.file.name,
+      mimeType: active.file.type || 'application/pdf',
+      bytes,
+    };
+  }
+  if (active.kind === 'sample-pdf') {
+    return {
+      kind: 'sample-pdf',
+      sampleId: active.sampleId,
+      fileName: active.fileName,
+      bytes: active.bytes.slice().buffer,
+    };
+  }
+  return {
+    kind: 'sample-direct',
+    sampleId: active.sampleId,
+    fileName: active.fileName,
+    convention: active.convention,
+  };
+}
+
+async function extractCatalogSections(
+  activeSource: ActiveSource | null,
+  codes: string[],
+  conv: DayConvention,
+  extraManualSections: Section[],
+): Promise<SelectedCoursesExtraction> {
+  let baseExtraction: SelectedCoursesExtraction = {
+    sectionsByCourse: {},
+    retainedSectionCount: 0,
+    discardedSectionCount: 0,
+    hasFacultyData: false,
+  };
+
+  if (activeSource?.kind === 'file') {
+    baseExtraction = await extractSelectedCourses(activeSource.file, codes, conv);
+  } else if (activeSource?.kind === 'sample-pdf') {
+    baseExtraction = await extractSelectedCourses(activeSource.bytes, codes, conv);
+  } else if (activeSource?.kind === 'sample-direct') {
+    const tempSections = getSampleSections(activeSource.sampleId);
+    baseExtraction = extractFromSections(tempSections, codes);
+  }
+
+  if (extraManualSections.length > 0) {
+    const manualExt = extractFromSections(extraManualSections, codes);
+    for (const code of Object.keys(manualExt.sectionsByCourse)) {
+      const list = manualExt.sectionsByCourse[code] ?? [];
+      if (!baseExtraction.sectionsByCourse[code]) {
+        baseExtraction.sectionsByCourse[code] = [];
+      }
+      baseExtraction.sectionsByCourse[code].push(...list);
+    }
+    baseExtraction.retainedSectionCount += manualExt.retainedSectionCount;
+    baseExtraction.discardedSectionCount += manualExt.discardedSectionCount;
+    baseExtraction.hasFacultyData =
+      baseExtraction.hasFacultyData || manualExt.hasFacultyData;
+  }
+
+  return baseExtraction;
+}
+
+function isPageReloadOnUpload(): boolean {
+  if (typeof window === 'undefined') return false;
+  return isPageReload() && parsePathname(window.location.pathname) === 'upload';
+}
+
 export function App() {
+  const [isHydrating, setIsHydrating] = useState<boolean>(
+    () => !isPageReloadOnUpload() && hasPersistedSessionFlag(),
+  );
+  const hasHydratedRef = useRef(false);
+  const lastSavedSourceRef = useRef<ActiveSource | null>(null);
+
   const [currentStep, setCurrentStep] = useState<1 | 2 | 3 | 4>(1);
   const [maxReachedStep, setMaxReachedStep] = useState<1 | 2 | 3 | 4>(1);
   const [appMode, setAppMode] = useState<'auto' | 'manual'>('auto');
@@ -144,6 +260,409 @@ export function App() {
     () => (extraction ? detectClassTimeBlocks(extraction.sectionsByCourse) : []),
     [extraction],
   );
+
+  const navigateToStep = useCallback(
+    (
+      nextMode: 'auto' | 'manual',
+      nextStep: 1 | 2 | 3 | 4,
+      historyMode: 'push' | 'replace' | 'none' = 'push',
+    ) => {
+      setAppMode(nextMode);
+      setCurrentStep(nextStep);
+      if (typeof window !== 'undefined' && historyMode !== 'none') {
+        const targetPath = getPathForStep(nextMode, nextStep);
+        if (window.location.pathname !== targetPath) {
+          if (historyMode === 'push') {
+            window.history.pushState(null, '', targetPath);
+          } else {
+            window.history.replaceState(null, '', targetPath);
+          }
+        }
+      }
+    },
+    [],
+  );
+
+  // Sync document title with current workflow step
+  useEffect(() => {
+    if (typeof document === 'undefined' || isHydrating) return;
+    document.title = getTitleForStep(appMode, currentStep);
+  }, [appMode, currentStep, isHydrating]);
+
+  // Hydrate persisted session & apply per-step reload behavior on startup
+  useEffect(() => {
+    let cancelled = false;
+
+    async function hydrate() {
+      if (typeof window === 'undefined') {
+        hasHydratedRef.current = true;
+        setIsHydrating(false);
+        return;
+      }
+
+      const reload = isPageReload();
+      const pathname = window.location.pathname;
+
+      if (reload && parsePathname(pathname) === 'upload') {
+        await clearPersistedSession();
+        if (cancelled) return;
+        if (window.location.pathname !== '/') {
+          window.history.replaceState(null, '', '/');
+        }
+        hasHydratedRef.current = true;
+        setIsHydrating(false);
+        return;
+      }
+
+      if (!hasPersistedSessionFlag()) {
+        if (pathname !== '/') {
+          window.history.replaceState(null, '', '/');
+        }
+        hasHydratedRef.current = true;
+        setIsHydrating(false);
+        return;
+      }
+
+      const loaded = await loadPersistedSession();
+      if (cancelled) return;
+
+      const resolved = resolveHydratedSession(
+        loaded.session,
+        pathname,
+        reload,
+        DEFAULT_PREFERENCES,
+      );
+
+      if (resolved.action === 'fresh' || !resolved.session) {
+        if (resolved.shouldRewriteStorage) {
+          await clearPersistedSession();
+          if (cancelled) return;
+        }
+        if (window.location.pathname !== '/') {
+          window.history.replaceState(null, '', '/');
+        }
+        hasHydratedRef.current = true;
+        setIsHydrating(false);
+        return;
+      }
+
+      const nextSession = resolved.session;
+      const restoredSource = loaded.source ? restoreActiveSource(loaded.source) : null;
+      lastSavedSourceRef.current = restoredSource;
+
+      let nextExtraction = nextSession.extraction;
+      if (
+        nextSession.appMode === 'auto' &&
+        nextSession.currentStep >= 3 &&
+        !nextExtraction &&
+        nextSession.selectedCodes.length > 0 &&
+        (restoredSource || nextSession.manualSections.length > 0)
+      ) {
+        nextExtraction = await extractCatalogSections(
+          restoredSource,
+          nextSession.selectedCodes,
+          nextSession.convention,
+          nextSession.manualSections,
+        );
+        if (cancelled) return;
+      }
+
+      let nextManualCatalog = nextSession.manualCatalogByCourse;
+      if (
+        nextSession.appMode === 'manual' &&
+        nextSession.currentStep === 2 &&
+        Object.keys(nextManualCatalog).length === 0 &&
+        nextSession.baseIndexResult &&
+        (restoredSource || nextSession.manualSections.length > 0)
+      ) {
+        const mergedIndex = mergeManualIntoIndex(
+          nextSession.baseIndexResult,
+          nextSession.manualSections,
+        );
+        const allCodes = mergedIndex.courses.map((c) => c.code);
+        const manualExt = await extractCatalogSections(
+          restoredSource,
+          allCodes,
+          nextSession.convention,
+          nextSession.manualSections,
+        );
+        if (cancelled) return;
+        nextManualCatalog = manualExt.sectionsByCourse;
+      }
+
+      let nextSolverResult: SolverResult | null = null;
+      if (
+        nextSession.appMode === 'auto' &&
+        nextSession.currentStep === 4 &&
+        nextExtraction
+      ) {
+        nextSolverResult = solveSchedules(
+          nextExtraction.sectionsByCourse,
+          nextSession.preferences,
+          nextExtraction.hasFacultyData,
+          nextSession.pinnedSectionByCourse,
+          nextSession.excludedSectionIds,
+        );
+      }
+
+      setConvention(nextSession.convention);
+      setSource(restoredSource);
+      setBaseIndexResult(nextSession.baseIndexResult);
+      setManualSections(nextSession.manualSections);
+      setSelectedCodes(nextSession.selectedCodes);
+      setExtraction(nextExtraction);
+      setPreferences(nextSession.preferences);
+      setPinnedSectionByCourse(nextSession.pinnedSectionByCourse);
+      setExcludedSectionIds(nextSession.excludedSectionIds);
+      setManualCatalogByCourse(nextManualCatalog);
+      setManualSelectedSections(nextSession.manualSelectedSections);
+      setManualFullSectionIds(nextSession.manualFullSectionIds);
+      setSolverResult(nextSolverResult);
+      setAppMode(nextSession.appMode);
+      setCurrentStep(nextSession.currentStep);
+      setMaxReachedStep(nextSession.maxReachedStep);
+
+      const targetPath = getPathForStep(nextSession.appMode, nextSession.currentStep);
+      if (window.location.pathname !== targetPath) {
+        window.history.replaceState(null, '', targetPath);
+      }
+
+      if (resolved.shouldRewriteStorage) {
+        await saveSessionState({
+          ...nextSession,
+          extraction: nextExtraction,
+          manualCatalogByCourse: nextManualCatalog,
+        });
+        if (cancelled) return;
+      }
+
+      hasHydratedRef.current = true;
+      setIsHydrating(false);
+    }
+
+    void hydrate();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Persist source binary/metadata separately from lightweight workflow state
+  useEffect(() => {
+    if (!hasHydratedRef.current || isHydrating) return;
+    if (source === lastSavedSourceRef.current) return;
+    lastSavedSourceRef.current = source;
+
+    if (!source) {
+      void saveSourceBlob(null);
+      return;
+    }
+
+    let cancelled = false;
+    void serializeActiveSource(source).then((serialized) => {
+      if (!cancelled) {
+        return saveSourceBlob(serialized);
+      }
+      return undefined;
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isHydrating, source]);
+
+  // Persist workflow state whenever any step/selection changes
+  useEffect(() => {
+    if (!hasHydratedRef.current || isHydrating || !baseIndexResult) return;
+
+    const snapshot: PersistedSessionState = {
+      version: 1,
+      appMode,
+      currentStep,
+      maxReachedStep,
+      convention,
+      baseIndexResult,
+      manualSections,
+      selectedCodes,
+      extraction,
+      preferences,
+      pinnedSectionByCourse,
+      excludedSectionIds,
+      manualCatalogByCourse,
+      manualSelectedSections,
+      manualFullSectionIds,
+    };
+    void saveSessionState(snapshot);
+  }, [
+    appMode,
+    baseIndexResult,
+    convention,
+    currentStep,
+    excludedSectionIds,
+    extraction,
+    isHydrating,
+    manualCatalogByCourse,
+    manualFullSectionIds,
+    manualSections,
+    manualSelectedSections,
+    maxReachedStep,
+    pinnedSectionByCourse,
+    preferences,
+    selectedCodes,
+  ]);
+
+  const latestNavStateRef = useRef({
+    appMode,
+    currentStep,
+    maxReachedStep,
+    indexResult,
+    source,
+    convention,
+    manualSections,
+    selectedCodes,
+    extraction,
+    preferences,
+    pinnedSectionByCourse,
+    excludedSectionIds,
+    manualCatalogByCourse,
+    solverResult,
+  });
+
+  latestNavStateRef.current = {
+    appMode,
+    currentStep,
+    maxReachedStep,
+    indexResult,
+    source,
+    convention,
+    manualSections,
+    selectedCodes,
+    extraction,
+    preferences,
+    pinnedSectionByCourse,
+    excludedSectionIds,
+    manualCatalogByCourse,
+    solverResult,
+  };
+
+  // Handle browser Back / Forward buttons cleanly across steps
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+
+    const onPopState = () => {
+      if (!hasHydratedRef.current) return;
+      const s = latestNavStateRef.current;
+      const targetRoute = parsePathname(window.location.pathname);
+
+      if (targetRoute === 'upload') {
+        navigateToStep(s.appMode, 1, 'none');
+        return;
+      }
+
+      if (!s.indexResult) {
+        window.history.replaceState(null, '', getPathForStep(s.appMode, s.currentStep));
+        return;
+      }
+
+      if (targetRoute === 'courses') {
+        setMaxReachedStep((prev) => (prev < 2 ? 2 : prev));
+        navigateToStep('auto', 2, 'none');
+        return;
+      }
+
+      if (targetRoute === 'build') {
+        if (Object.keys(s.manualCatalogByCourse).length === 0) {
+          const allCodes = s.indexResult.courses.map((c) => c.code);
+          void extractCatalogSections(
+            s.source,
+            allCodes,
+            s.convention,
+            s.manualSections,
+          ).then((ext) => {
+            setManualCatalogByCourse(ext.sectionsByCourse);
+            setMaxReachedStep(2);
+            navigateToStep('manual', 2, 'none');
+          });
+        } else {
+          setMaxReachedStep(2);
+          navigateToStep('manual', 2, 'none');
+        }
+        return;
+      }
+
+      if (targetRoute === 'preferences') {
+        if (s.selectedCodes.length === 0) {
+          window.history.replaceState(null, '', '/courses');
+          setMaxReachedStep(2);
+          navigateToStep('auto', 2, 'none');
+          return;
+        }
+        if (!s.extraction) {
+          void extractCatalogSections(
+            s.source,
+            s.selectedCodes,
+            s.convention,
+            s.manualSections,
+          ).then((ext) => {
+            setExtraction(ext);
+            setMaxReachedStep((prev) => (prev < 3 ? 3 : prev));
+            navigateToStep('auto', 3, 'none');
+          });
+        } else {
+          setMaxReachedStep((prev) => (prev < 3 ? 3 : prev));
+          navigateToStep('auto', 3, 'none');
+        }
+        return;
+      }
+
+      // targetRoute === 'routines'
+      if (s.selectedCodes.length === 0) {
+        window.history.replaceState(null, '', '/courses');
+        setMaxReachedStep(2);
+        navigateToStep('auto', 2, 'none');
+        return;
+      }
+
+      if (!s.extraction) {
+        void extractCatalogSections(
+          s.source,
+          s.selectedCodes,
+          s.convention,
+          s.manualSections,
+        ).then((ext) => {
+          setExtraction(ext);
+          const res = solveSchedules(
+            ext.sectionsByCourse,
+            s.preferences,
+            ext.hasFacultyData,
+            s.pinnedSectionByCourse,
+            s.excludedSectionIds,
+          );
+          setSolverResult(res);
+          setMaxReachedStep(4);
+          navigateToStep('auto', 4, 'none');
+        });
+        return;
+      }
+
+      if (!s.solverResult) {
+        const res = solveSchedules(
+          s.extraction.sectionsByCourse,
+          s.preferences,
+          s.extraction.hasFacultyData,
+          s.pinnedSectionByCourse,
+          s.excludedSectionIds,
+        );
+        setSolverResult(res);
+      }
+      setMaxReachedStep(4);
+      navigateToStep('auto', 4, 'none');
+    };
+
+    window.addEventListener('popstate', onPopState);
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+    };
+  }, [navigateToStep]);
 
   const resetDownstreamFromSource = useCallback(() => {
     setAppMode('auto');
@@ -309,39 +828,14 @@ export function App() {
 
       setIsExtracting(true);
       try {
-        let baseExtraction: SelectedCoursesExtraction = {
-          sectionsByCourse: {},
-          retainedSectionCount: 0,
-          discardedSectionCount: 0,
-          hasFacultyData: false,
-        };
-
-        if (source?.kind === 'file') {
-          baseExtraction = await extractSelectedCourses(source.file, codes, convention);
-        } else if (source?.kind === 'sample-pdf') {
-          baseExtraction = await extractSelectedCourses(source.bytes, codes, convention);
-        } else if (source?.kind === 'sample-direct') {
-          const tempSections = getSampleSections(source.sampleId);
-          baseExtraction = extractFromSections(tempSections, codes);
-        }
-
-        if (manualSections.length > 0) {
-          const manualExt = extractFromSections(manualSections, codes);
-          for (const code of Object.keys(manualExt.sectionsByCourse)) {
-            const list = manualExt.sectionsByCourse[code] ?? [];
-            if (!baseExtraction.sectionsByCourse[code]) {
-              baseExtraction.sectionsByCourse[code] = [];
-            }
-            baseExtraction.sectionsByCourse[code].push(...list);
-          }
-          baseExtraction.retainedSectionCount += manualExt.retainedSectionCount;
-          baseExtraction.discardedSectionCount += manualExt.discardedSectionCount;
-          baseExtraction.hasFacultyData =
-            baseExtraction.hasFacultyData || manualExt.hasFacultyData;
-        }
-
-        setExtraction(baseExtraction);
-        return baseExtraction;
+        const nextExtraction = await extractCatalogSections(
+          source,
+          codes,
+          convention,
+          manualSections,
+        );
+        setExtraction(nextExtraction);
+        return nextExtraction;
       } finally {
         setIsExtracting(false);
       }
@@ -412,9 +906,9 @@ export function App() {
       };
     });
 
-    setCurrentStep(3);
     setMaxReachedStep((prev) => (prev < 3 ? 3 : prev));
-  }, [runExtractionForSelection, selectedCodes]);
+    navigateToStep('auto', 3, 'push');
+  }, [navigateToStep, runExtractionForSelection, selectedCodes]);
 
   const handleGenerateRoutines = useCallback(async () => {
     const activeExtraction =
@@ -429,11 +923,12 @@ export function App() {
       excludedSectionIds,
     );
     setSolverResult(result);
-    setCurrentStep(4);
     setMaxReachedStep(4);
+    navigateToStep('auto', 4, 'push');
   }, [
     excludedSectionIds,
     extraction,
+    navigateToStep,
     pinnedSectionByCourse,
     preferences,
     runExtractionForSelection,
@@ -626,11 +1121,9 @@ export function App() {
   }, []);
 
   const handleStartAutoPlan = useCallback(() => {
-    setAppMode('auto');
-    setManualCatalogByCourse({});
-    setCurrentStep(2);
     setMaxReachedStep((prev) => (appMode === 'manual' ? 2 : prev < 2 ? 2 : prev));
-  }, [appMode]);
+    navigateToStep('auto', 2, 'push');
+  }, [appMode, navigateToStep]);
 
   const handleStartManualBuild = useCallback(async () => {
     if (!indexResult || indexResult.courses.length === 0) return;
@@ -639,41 +1132,21 @@ export function App() {
     if (Object.keys(manualCatalogByCourse).length === 0) {
       setIsLoadingManual(true);
       try {
-        let baseExt: SelectedCoursesExtraction = {
-          sectionsByCourse: {},
-          retainedSectionCount: 0,
-          discardedSectionCount: 0,
-          hasFacultyData: false,
-        };
-        if (source?.kind === 'file') {
-          baseExt = await extractSelectedCourses(source.file, allCodes, convention);
-        } else if (source?.kind === 'sample-pdf') {
-          baseExt = await extractSelectedCourses(source.bytes, allCodes, convention);
-        } else if (source?.kind === 'sample-direct') {
-          const tempSections = getSampleSections(source.sampleId);
-          baseExt = extractFromSections(tempSections, allCodes);
-        }
-
-        if (manualSections.length > 0) {
-          const manualExt = extractFromSections(manualSections, allCodes);
-          for (const code of Object.keys(manualExt.sectionsByCourse)) {
-            const list = manualExt.sectionsByCourse[code] ?? [];
-            if (!baseExt.sectionsByCourse[code]) {
-              baseExt.sectionsByCourse[code] = [];
-            }
-            baseExt.sectionsByCourse[code].push(...list);
-          }
-        }
+        const baseExt = await extractCatalogSections(
+          source,
+          allCodes,
+          convention,
+          manualSections,
+        );
         setManualCatalogByCourse(baseExt.sectionsByCourse);
       } finally {
         setIsLoadingManual(false);
       }
     }
 
-    setAppMode('manual');
-    setCurrentStep(2);
     setMaxReachedStep(2);
-  }, [convention, indexResult, manualCatalogByCourse, manualSections, source]);
+    navigateToStep('manual', 2, 'push');
+  }, [convention, indexResult, manualCatalogByCourse, manualSections, navigateToStep, source]);
 
   const handleToggleManualSection = useCallback(
     (section: Section) => {
@@ -718,29 +1191,31 @@ export function App() {
     async (step: 1 | 2 | 3 | 4) => {
       if (step > maxReachedStep) return;
       if (appMode === 'manual') {
-        if (step <= 2) setCurrentStep(step);
+        if (step <= 2) navigateToStep('manual', step, 'push');
         return;
       }
-      if (step === 3 && !extraction && selectedCodes.length > 0) {
-        await runExtractionForSelection(selectedCodes);
+      let activeExt = extraction;
+      if (step >= 3 && !activeExt && selectedCodes.length > 0) {
+        activeExt = await runExtractionForSelection(selectedCodes);
       }
-      if (step === 4 && !solverResult && extraction) {
+      if (step === 4 && !solverResult && activeExt) {
         const res = solveSchedules(
-          extraction.sectionsByCourse,
+          activeExt.sectionsByCourse,
           preferences,
-          extraction.hasFacultyData,
+          activeExt.hasFacultyData,
           pinnedSectionByCourse,
           excludedSectionIds,
         );
         setSolverResult(res);
       }
-      setCurrentStep(step);
+      navigateToStep('auto', step, 'push');
     },
     [
       appMode,
       excludedSectionIds,
       extraction,
       maxReachedStep,
+      navigateToStep,
       pinnedSectionByCourse,
       preferences,
       runExtractionForSelection,
@@ -761,7 +1236,7 @@ export function App() {
       />
 
       <main className="app-main" id="main-content">
-        {currentStep === 1 && (
+        {!isHydrating && currentStep === 1 && (
           <PdfUploadStep
             indexResult={indexResult}
             isParsing={isParsing}
@@ -778,7 +1253,7 @@ export function App() {
           />
         )}
 
-        {appMode === 'manual' && currentStep === 2 && indexResult && (
+        {!isHydrating && appMode === 'manual' && currentStep === 2 && indexResult && (
           <ManualBuilderStep
             indexResult={indexResult}
             sectionsByCourse={manualCatalogByCourse}
@@ -794,7 +1269,7 @@ export function App() {
           />
         )}
 
-        {appMode === 'auto' && currentStep === 2 && indexResult && (
+        {!isHydrating && appMode === 'auto' && currentStep === 2 && indexResult && (
           <CourseSelectStep
             indexResult={indexResult}
             selectedCodes={selectedCodes}
@@ -809,24 +1284,24 @@ export function App() {
                 : null
             }
             isExtracting={isExtracting}
-            onBack={() => setCurrentStep(1)}
+            onBack={() => navigateToStep('auto', 1, 'push')}
             onContinue={handleProceedToPreferences}
           />
         )}
 
-        {appMode === 'auto' && currentStep === 3 && (
+        {!isHydrating && appMode === 'auto' && currentStep === 3 && (
           <PreferencesStep
             selectedCourses={selectedCourseItems}
             hasFacultyData={effectiveHasFacultyData}
             availableTimeBlocks={availableTimeBlocks}
             preferences={preferences}
             onChangePreferences={setPreferences}
-            onBack={() => setCurrentStep(2)}
+            onBack={() => navigateToStep('auto', 2, 'push')}
             onGenerate={handleGenerateRoutines}
           />
         )}
 
-        {appMode === 'auto' && currentStep === 4 && solverResult && (
+        {!isHydrating && appMode === 'auto' && currentStep === 4 && solverResult && (
           <RoutineResultsStep
             solverResult={solverResult}
             preferences={preferences}
@@ -843,8 +1318,8 @@ export function App() {
             onChangePriorityMode={handleChangePriorityMode}
             onCopyText={handleCopyText}
             onDownloadIcs={handleDownloadIcs}
-            onBackToPreferences={() => setCurrentStep(3)}
-            onBackToCourses={() => setCurrentStep(2)}
+            onBackToPreferences={() => navigateToStep('auto', 3, 'push')}
+            onBackToCourses={() => navigateToStep('auto', 2, 'push')}
           />
         )}
       </main>
