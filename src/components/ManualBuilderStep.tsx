@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { CalendarDays, Check, ChevronDown, Search, Share, Trash2, X } from 'lucide-react';
+import { Ban, CalendarDays, Check, ChevronDown, Search, Share, Trash2, X } from 'lucide-react';
 import { sectionsConflict } from '../engine/scheduler';
 import { scoreRoutineSections } from '../engine/scoring';
 import type {
@@ -15,8 +15,11 @@ export interface ManualBuilderStepProps {
   indexResult: PdfIndexResult;
   sectionsByCourse: Record<string, Section[]>;
   selectedSections: Section[];
+  fullSectionIds: string[];
   hasFacultyData: boolean;
   onToggleSection: (section: Section) => void;
+  onToggleFullSection: (section: Section) => void;
+  onClearFullSections: () => void;
   onClearAll: () => void;
   onCopyText: (routine: ScoredRoutine) => Promise<void>;
   onDownloadIcs: (routine: ScoredRoutine) => void;
@@ -69,8 +72,11 @@ export function ManualBuilderStep({
   indexResult,
   sectionsByCourse,
   selectedSections,
+  fullSectionIds,
   hasFacultyData,
   onToggleSection,
+  onToggleFullSection,
+  onClearFullSections,
   onClearAll,
   onCopyText,
   onDownloadIcs,
@@ -83,6 +89,9 @@ export function ManualBuilderStep({
     () => (indexResult.courses.length === 1 ? indexResult.courses[0].code : null),
   );
   const [copyStatus, setCopyStatus] = useState<'idle' | 'copied' | 'error'>('idle');
+  const [statusMessage, setStatusMessage] = useState('');
+
+  const fullSectionIdSet = useMemo(() => new Set(fullSectionIds), [fullSectionIds]);
 
   useEffect(() => {
     headingRef.current?.focus();
@@ -185,6 +194,43 @@ export function ManualBuilderStep({
     }
   };
 
+  const handleMarkAddedSectionFull = (sec: Section) => {
+    onToggleFullSection(sec);
+    const isVisibleInPicker = filteredCourses
+      .slice(0, 60)
+      .some((course) => course.code === sec.courseCode);
+    if (!isVisibleInPicker) {
+      setQuery(sec.courseCode);
+    }
+    setExpandedCourseCode(sec.courseCode);
+    setStatusMessage(
+      `Marked ${sec.courseCode} section ${sec.sectionCode} full and removed it from your routine.`,
+    );
+  };
+
+  const handleToggleFullInPicker = (sec: Section) => {
+    const wasFull = fullSectionIdSet.has(sec.id);
+    onToggleFullSection(sec);
+    setStatusMessage(
+      wasFull
+        ? `Reopened ${sec.courseCode} section ${sec.sectionCode}.`
+        : `Marked ${sec.courseCode} section ${sec.sectionCode} full.`,
+    );
+  };
+
+  const handleResetAllFull = () => {
+    const count = fullSectionIds.length;
+    onClearFullSections();
+    setStatusMessage(`Cleared ${count} full section ${count === 1 ? 'mark' : 'marks'}.`);
+  };
+
+  const liveAnnouncement =
+    copyStatus === 'copied'
+      ? 'Routine copied to clipboard.'
+      : copyStatus === 'error'
+        ? 'Could not copy routine to clipboard.'
+        : statusMessage;
+
   return (
     <section className="wb-section" aria-labelledby="manual-builder-heading">
       <header className="wb-top-header">
@@ -281,6 +327,10 @@ export function ManualBuilderStep({
         </div>
       </header>
 
+      <span className="visually-hidden" role="status" aria-live="polite">
+        {liveAnnouncement}
+      </span>
+
       <div className="mb-grid">
         {/* Left: Live Weekly Visual Review */}
         <div className="wb-main">
@@ -315,15 +365,27 @@ export function ManualBuilderStep({
                         </div>
                       </div>
 
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm no-print"
-                        aria-label={`Remove ${sec.courseCode} section ${sec.sectionCode}`}
-                        onClick={() => onToggleSection(sec)}
-                      >
-                        <X size={14} aria-hidden="true" />
-                        <span>Remove</span>
-                      </button>
+                      <div className="wb-section-actions no-print">
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-danger-ghost"
+                          aria-label={`Full, mark ${sec.courseCode} section ${sec.sectionCode} full`}
+                          onClick={() => handleMarkAddedSectionFull(sec)}
+                        >
+                          <Ban size={14} aria-hidden="true" />
+                          <span>Full</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          aria-label={`Remove ${sec.courseCode} section ${sec.sectionCode}`}
+                          onClick={() => onToggleSection(sec)}
+                        >
+                          <X size={14} aria-hidden="true" />
+                          <span>Remove</span>
+                        </button>
+                      </div>
                     </li>
                   ))}
                 </ul>
@@ -335,7 +397,18 @@ export function ManualBuilderStep({
         {/* Right: Course & Section Search Picker (Clashes Blocked) */}
         <aside className="mb-picker no-print" aria-label="Course catalog">
           <div className="wb-rail-card">
-            <h2 className="wb-rail-title">Add courses</h2>
+            <div className="wb-rail-head">
+              <h2 className="wb-rail-title">Add courses</h2>
+              {fullSectionIds.length > 0 && (
+                <button
+                  type="button"
+                  className="mb-reset-full-btn tabular-nums"
+                  onClick={handleResetAllFull}
+                >
+                  Reset {fullSectionIds.length} full
+                </button>
+              )}
+            </div>
 
             <search>
               <label htmlFor={searchId} className="visually-hidden">
@@ -367,13 +440,14 @@ export function ManualBuilderStep({
                   const chosen = selectedByCourse.get(course.code);
                   const isExpanded = expandedCourseCode === course.code;
 
+                  let openCount = 0;
                   let fitCount = 0;
-                  if (selectedSections.length > 0) {
-                    for (const s of sections) {
-                      if (!findClashingSelected(s)) fitCount += 1;
+                  for (const s of sections) {
+                    if (fullSectionIdSet.has(s.id)) continue;
+                    openCount += 1;
+                    if (selectedSections.length === 0 || !findClashingSelected(s)) {
+                      fitCount += 1;
                     }
-                  } else {
-                    fitCount = sections.length;
                   }
 
                   return (
@@ -400,7 +474,9 @@ export function ManualBuilderStep({
                             <span className="course-faculty-count">
                               {selectedSections.length > 0
                                 ? `${fitCount}/${sections.length} fit`
-                                : `${sections.length}`}
+                                : openCount < sections.length
+                                  ? `${openCount}/${sections.length} open`
+                                  : `${sections.length}`}
                             </span>
                           )}
                           <ChevronDown
@@ -420,22 +496,29 @@ export function ManualBuilderStep({
                           ) : (
                             <ul className="mb-sec-list">
                               {sections.map((sec) => {
-                                const isSelected = chosen?.id === sec.id;
-                                const clashWith = isSelected ? null : findClashingSelected(sec);
+                                const isFull = fullSectionIdSet.has(sec.id);
+                                const isSelected = !isFull && chosen?.id === sec.id;
+                                const clashWith =
+                                  isSelected || isFull ? null : findClashingSelected(sec);
                                 const room = getRoomsSummary(sec);
 
                                 return (
-                                  <li key={sec.id}>
+                                  <li
+                                    key={sec.id}
+                                    className={`mb-sec-item${isSelected ? ' is-selected' : ''}${isFull ? ' is-full' : ''}${!isFull && clashWith ? ' is-clash' : ''}`}
+                                  >
                                     <button
                                       type="button"
-                                      className={`mb-sec-btn${isSelected ? ' is-selected' : ''}`}
-                                      disabled={Boolean(clashWith)}
+                                      className="mb-sec-btn"
+                                      disabled={isFull || Boolean(clashWith)}
                                       aria-pressed={isSelected}
                                       onClick={() => onToggleSection(sec)}
                                     >
                                       <div className="mb-sec-top">
                                         <span className="mb-sec-id tabular-nums">
-                                          <span>Sec {sec.sectionCode}</span>
+                                          <span className="mb-sec-code">
+                                            Sec {sec.sectionCode}
+                                          </span>
                                           {sec.faculty && (
                                             <span className="mb-sec-fac">{sec.faculty}</span>
                                           )}
@@ -457,6 +540,22 @@ export function ManualBuilderStep({
                                         {formatMeetingsSummary(sec.meetings)}
                                         {room ? `, ${room}` : ''}
                                       </div>
+                                    </button>
+
+                                    <button
+                                      type="button"
+                                      className={`mb-sec-full-btn${isFull ? ' is-full' : ''}`}
+                                      aria-pressed={isFull}
+                                      aria-label={`Full, ${sec.courseCode} section ${sec.sectionCode}`}
+                                      title={
+                                        isFull
+                                          ? 'Marked full — click to reopen'
+                                          : 'Mark section as full'
+                                      }
+                                      onClick={() => handleToggleFullInPicker(sec)}
+                                    >
+                                      <span>Full</span>
+                                      {isFull && <X size={11} aria-hidden="true" />}
                                     </button>
                                   </li>
                                 );

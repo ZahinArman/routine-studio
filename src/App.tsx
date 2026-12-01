@@ -102,6 +102,7 @@ export function App() {
   const [manualSections, setManualSections] = useState<Section[]>([]);
   const [manualCatalogByCourse, setManualCatalogByCourse] = useState<Record<string, Section[]>>({});
   const [manualSelectedSections, setManualSelectedSections] = useState<Section[]>([]);
+  const [manualFullSectionIds, setManualFullSectionIds] = useState<string[]>([]);
   const [isLoadingManual, setIsLoadingManual] = useState(false);
 
   const [isParsing, setIsParsing] = useState(false);
@@ -154,6 +155,7 @@ export function App() {
     setSolverResult(null);
     setManualCatalogByCourse({});
     setManualSelectedSections([]);
+    setManualFullSectionIds([]);
     setPreferences(DEFAULT_PREFERENCES);
     setMaxReachedStep(1);
   }, []);
@@ -220,6 +222,7 @@ export function App() {
         setSolverResult(null);
         setManualCatalogByCourse({});
         setManualSelectedSections([]);
+        setManualFullSectionIds([]);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Unable to re-parse with selected convention.';
         setParseError(msg);
@@ -672,20 +675,43 @@ export function App() {
     setMaxReachedStep(2);
   }, [convention, indexResult, manualCatalogByCourse, manualSections, source]);
 
-  const handleToggleManualSection = useCallback((section: Section) => {
-    setManualSelectedSections((prev) => {
-      if (prev.some((s) => s.id === section.id)) {
-        return prev.filter((s) => s.id !== section.id);
-      }
-      for (const other of prev) {
-        if (other.courseCode !== section.courseCode && sectionsConflict(section, other)) {
+  const handleToggleManualSection = useCallback(
+    (section: Section) => {
+      setManualSelectedSections((prev) => {
+        if (prev.some((s) => s.id === section.id)) {
+          return prev.filter((s) => s.id !== section.id);
+        }
+        if (manualFullSectionIds.includes(section.id)) {
           return prev;
         }
-      }
-      return [...prev.filter((s) => s.courseCode !== section.courseCode), section].sort((a, b) =>
-        a.courseCode.localeCompare(b.courseCode),
-      );
-    });
+        for (const other of prev) {
+          if (other.courseCode !== section.courseCode && sectionsConflict(section, other)) {
+            return prev;
+          }
+        }
+        return [...prev.filter((s) => s.courseCode !== section.courseCode), section].sort((a, b) =>
+          a.courseCode.localeCompare(b.courseCode),
+        );
+      });
+    },
+    [manualFullSectionIds],
+  );
+
+  const handleToggleManualFullSection = useCallback((section: Section) => {
+    setManualFullSectionIds((prev) =>
+      prev.includes(section.id)
+        ? prev.filter((id) => id !== section.id)
+        : [...prev, section.id],
+    );
+    setManualSelectedSections((prev) =>
+      prev.some((s) => s.id === section.id)
+        ? prev.filter((s) => s.id !== section.id)
+        : prev,
+    );
+  }, []);
+
+  const handleClearManualFullSections = useCallback(() => {
+    setManualFullSectionIds([]);
   }, []);
 
   const handleSelectStep = useCallback(
@@ -757,8 +783,11 @@ export function App() {
             indexResult={indexResult}
             sectionsByCourse={manualCatalogByCourse}
             selectedSections={manualSelectedSections}
+            fullSectionIds={manualFullSectionIds}
             hasFacultyData={indexResult.hasFacultyData}
             onToggleSection={handleToggleManualSection}
+            onToggleFullSection={handleToggleManualFullSection}
+            onClearFullSections={handleClearManualFullSections}
             onClearAll={() => setManualSelectedSections([])}
             onCopyText={handleCopyText}
             onDownloadIcs={handleDownloadIcs}
